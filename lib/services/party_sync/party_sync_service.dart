@@ -602,9 +602,12 @@ class PartySyncService {
       revision: ++_revision,
       payload: {
         'song': song,
+        // Only share the Host's HTTP audio stream URL when serving a local offline file.
+        // For online tracks, each speaker resolves its own platform-compatible stream URL
+        // (e.g., AAC/MP4 on iOS/Windows vs Opus/WebM on Android).
         'streamUrl': isOffline
             ? 'http://$hostIp:$hostPort/party/audio/$ytid'
-            : (overrideStreamUrl ?? _currentHostStreamUrl),
+            : null,
         'isHostStream': isOffline,
       },
     );
@@ -1347,8 +1350,13 @@ class PartySyncService {
           case PartyMessageType.prepare:
             final song = message.payload['song'] as Map?;
             final streamUrl = message.payload['streamUrl'] as String?;
+            final isHostStream = message.payload['isHostStream'] == true;
             if (song != null) {
-              await _prepareSpeakerAudio(song, overrideUrl: streamUrl);
+              await _prepareSpeakerAudio(
+                song,
+                overrideUrl: isHostStream ? streamUrl : null,
+                isHostStream: isHostStream,
+              );
             }
             break;
 
@@ -1612,7 +1620,11 @@ class PartySyncService {
   bool _isPreparingSpeakerAudio = false;
   int _speakerPrepareEpoch = 0;
 
-  Future<void> _prepareSpeakerAudio(Map song, {String? overrideUrl}) async {
+  Future<void> _prepareSpeakerAudio(
+    Map song, {
+    String? overrideUrl,
+    bool isHostStream = false,
+  }) async {
     final ytid = song['ytid']?.toString();
     if (ytid == null || ytid.isEmpty) return;
 
@@ -1655,10 +1667,21 @@ class PartySyncService {
 
       if (currentEpoch != _speakerPrepareEpoch) return;
 
-      // 3. Resolve stream URL: try host's overrideUrl first, fall back to direct fetch
-      var streamUrl = overrideUrl;
-      if (streamUrl == null || streamUrl.isEmpty) {
-        streamUrl = await fetchSongStreamUrl(ytid, song['isLive'] ?? false);
+      // 3. Resolve stream URL:
+      //    - If the host is serving a local offline file (isHostStream == true), use overrideUrl.
+      //    - For online tracks, each device resolves its own platform-compatible stream URL
+      //      (e.g., AAC/MP4 on iOS/Windows vs Opus/WebM on Android).
+      String? streamUrl;
+      if (isHostStream && overrideUrl != null && overrideUrl.isNotEmpty) {
+        streamUrl = overrideUrl;
+      } else {
+        final isLive = song['isLive'] == true;
+        streamUrl = await fetchSongStreamUrl(ytid, isLive);
+        if ((streamUrl == null || streamUrl.isEmpty) &&
+            isLive &&
+            song['streamUrl'] != null) {
+          streamUrl = song['streamUrl'].toString();
+        }
       }
 
       if (currentEpoch != _speakerPrepareEpoch) return;
@@ -1680,25 +1703,8 @@ class PartySyncService {
       audioHandler.mediaItem.add(mediaItem);
 
       // 5. Pre-load audio source in paused state
-      try {
-        final source = AudioSource.uri(Uri.parse(streamUrl));
-        await audioHandler.audioPlayer.setAudioSource(source);
-      } catch (err) {
-        if (overrideUrl != null && overrideUrl.isNotEmpty) {
-          logger.log('Host stream URL failed on speaker, falling back to direct resolve: $err');
-          streamUrl = await fetchSongStreamUrl(ytid, song['isLive'] ?? false);
-          if (streamUrl != null &&
-              streamUrl.isNotEmpty &&
-              currentEpoch == _speakerPrepareEpoch) {
-            final fallbackSource = AudioSource.uri(Uri.parse(streamUrl));
-            await audioHandler.audioPlayer.setAudioSource(fallbackSource);
-          } else {
-            rethrow;
-          }
-        } else {
-          rethrow;
-        }
-      }
+      final source = AudioSource.uri(Uri.parse(streamUrl));
+      await audioHandler.audioPlayer.setAudioSource(source);
 
       if (currentEpoch != _speakerPrepareEpoch) return;
       _currentlyPreparedYtid = ytid;

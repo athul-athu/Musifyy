@@ -11,6 +11,7 @@ import 'package:musify/models/position_data.dart';
 import 'package:musify/services/audio_service_android_auto.dart';
 import 'package:musify/services/common_services.dart';
 import 'package:musify/services/data_manager.dart';
+import 'package:musify/services/io_service.dart';
 import 'package:musify/services/listening_stats_service.dart';
 import 'package:musify/services/party_sync/party_sync_service.dart';
 import 'package:musify/services/proxy_manager.dart' show ytClient;
@@ -51,8 +52,7 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
       audioPlayer = AudioPlayer(
         audioLoadConfiguration: const AudioLoadConfiguration(
           darwinLoadControl: DarwinLoadControl(
-            automaticallyWaitsToMinimizeStalling: false,
-            preferredForwardBufferDuration: Duration(seconds: 3),
+            preferredForwardBufferDuration: Duration(seconds: 45),
             canUseNetworkResourcesForLiveStreamingWhilePaused: true,
           ),
         ),
@@ -120,10 +120,10 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
   // Playback, history, and timing limits.
   static const int _maxConsecutiveErrors = 3;
   static const int _maxHistorySize = 50;
-  static const int _queueLookahead = 3;
-  static const int _maxConcurrentPreloads = 2;
+  static const int _queueLookahead = 1;
+  static const int _maxConcurrentPreloads = 1;
   static const Duration _errorRetryDelay = Duration(seconds: 2);
-  static const Duration _songTransitionTimeout = Duration(seconds: 30);
+  static const Duration _songTransitionTimeout = Duration(seconds: 45);
   static const Duration _debounceInterval = Duration(milliseconds: 150);
   static const Duration _positionDataThreshold = Duration(milliseconds: 250);
   static const Duration _playbackStateHeartbeat = Duration(seconds: 1);
@@ -1733,8 +1733,27 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
   }
 
   void _preloadUpcomingSongs() {
-    // Don't attempt to preload while offline mode is enabled or no current song
-    if (offlineMode.value || _currentQueueIndex < 0) return;
+    // Don't attempt to preload while offline mode or low-data mode is enabled,
+    // or when there is no active song.
+    if (offlineMode.value || lowDataMode.value || _currentQueueIndex < 0) {
+      return;
+    }
+
+    // Prioritize active audio playback: if the player is still loading or
+    // buffering the current track, defer preloading so it doesn't compete for
+    // bandwidth on slow mobile data connections.
+    final state = audioPlayer.processingState;
+    if (state == ProcessingState.loading ||
+        state == ProcessingState.buffering) {
+      Future.delayed(const Duration(seconds: 5), () {
+        if (!offlineMode.value &&
+            !lowDataMode.value &&
+            audioPlayer.processingState == ProcessingState.ready) {
+          _preloadUpcomingSongs();
+        }
+      });
+      return;
+    }
 
     Future.microtask(() async {
       try {
@@ -2172,21 +2191,25 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
 
   Future<bool> _resolveOfflineAndSetPaths(Map songData) async {
     if (kIsWeb) return false;
+    final ytid = songData['ytid']?.toString();
     try {
-      final ytid = songData['ytid']?.toString();
       if (ytid != null && ytid.isNotEmpty) {
         final offlineSong = getOfflineSongByYtid(ytid);
         if (offlineSong.isNotEmpty) {
-          final audioPath = offlineSong['audioPath']?.toString();
-          if (audioPath != null && audioPath.isNotEmpty) {
-            final f = File(audioPath);
-            if (await f.exists()) {
-              songData['audioPath'] = audioPath;
-              if (offlineSong['artworkPath'] != null) {
-                songData['artworkPath'] = offlineSong['artworkPath'];
-              }
-              return true;
+          final resolvedAudio = FilePaths.resolveAudioPath(
+            offlineSong['audioPath']?.toString(),
+            ytid,
+          );
+          if (resolvedAudio != null) {
+            songData['audioPath'] = resolvedAudio;
+            final resolvedArtwork = FilePaths.resolveArtworkPath(
+              offlineSong['artworkPath']?.toString(),
+              ytid,
+            );
+            if (resolvedArtwork != null) {
+              songData['artworkPath'] = resolvedArtwork;
             }
+            return true;
           }
         }
       }
@@ -2198,13 +2221,23 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
       );
     }
 
-    // Fallback: prefer an existing local `audioPath` on the passed song
-    // object if the file exists.
+    // Fallback: prefer an existing local `audioPath` (or relocated file) on
+    // the passed song object.
     try {
-      final path = songData['audioPath']?.toString();
-      if (path != null && path.isNotEmpty) {
-        final f = File(path);
-        if (await f.exists()) return true;
+      final resolved = FilePaths.resolveAudioPath(
+        songData['audioPath']?.toString(),
+        ytid,
+      );
+      if (resolved != null) {
+        songData['audioPath'] = resolved;
+        final resolvedArtwork = FilePaths.resolveArtworkPath(
+          songData['artworkPath']?.toString(),
+          ytid,
+        );
+        if (resolvedArtwork != null) {
+          songData['artworkPath'] = resolvedArtwork;
+        }
+        return true;
       }
     } catch (_) {}
 
@@ -2368,14 +2401,15 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
 
   Future<String?> _getOfflineSongUrl(Map song) async {
     final audioPath = song['audioPath']?.toString();
-    if (audioPath == null || audioPath.isEmpty) {
-      logger.log('Missing audioPath for offline song: ${song['ytid']}');
-      return null;
+    final ytid = song['ytid']?.toString();
+    final resolved = FilePaths.resolveAudioPath(audioPath, ytid);
+    if (resolved != null) {
+      return resolved;
     }
 
-    final file = File(audioPath);
-    if (await file.exists()) {
-      return audioPath;
+    if (audioPath == null || audioPath.isEmpty) {
+      logger.log('Missing audioPath for offline song: $ytid');
+      return null;
     }
 
     logger.log('Offline audio file not found: $audioPath');
@@ -2489,13 +2523,13 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
 
       if (!isOffline) {
         final cacheKey =
-            'song_${song['ytid']}_${audioQualitySetting.value}_url';
+            'song_${song['ytid']}_${audioQualitySetting.value}${lowDataMode.value ? '_lowdata' : ''}_url';
         unawaited(addOrUpdateData<String>('cache', cacheKey, songUrl));
       }
 
       _updatePlaybackState();
 
-      Future.delayed(const Duration(seconds: 2), _preloadUpcomingSongs);
+      Future.delayed(const Duration(seconds: 8), _preloadUpcomingSongs);
 
       return true;
     } catch (e, stackTrace) {

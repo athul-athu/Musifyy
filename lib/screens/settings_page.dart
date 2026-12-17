@@ -147,6 +147,25 @@ class SettingsPage extends StatelessWidget {
           },
         ),
         ValueListenableBuilder<bool>(
+          valueListenable: lowDataMode,
+          builder: (_, value, __) {
+            return CustomBar(
+              'Low-Speed / Data Saver',
+              FluentIcons.cellular_data_1_24_regular,
+              description:
+                  'Prioritize active audio on mobile data and slow connections using lower-bitrate streams',
+              trailing: Switch(
+                value: value,
+                onChanged: (value) {
+                  lowDataMode.value = value;
+                  addOrUpdateData<bool>('settings', 'lowDataMode', value);
+                  showToast(context, context.l10n!.settingChangedMsg);
+                },
+              ),
+            );
+          },
+        ),
+        ValueListenableBuilder<bool>(
           valueListenable: useProxy,
           builder: (_, value, __) {
             return CustomBar(

@@ -47,6 +47,10 @@ final audioQualitySetting = ValueNotifier<String>(
   Hive.box('settings').get('audioQuality', defaultValue: 'high'),
 );
 
+final lowDataMode = ValueNotifier<bool>(
+  Hive.box('settings').get('lowDataMode', defaultValue: false),
+);
+
 final showAudioQualityBadge = ValueNotifier<bool>(
   Hive.box('settings').get('showAudioQualityBadge', defaultValue: false),
 );
@@ -148,6 +152,7 @@ void reloadSettingsFromStorage() {
     'audioQuality',
     defaultValue: 'high',
   );
+  lowDataMode.value = settings.get('lowDataMode', defaultValue: false);
   showAudioQualityBadge.value = settings.get(
     'showAudioQualityBadge',
     defaultValue: false,

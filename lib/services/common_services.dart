@@ -75,10 +75,62 @@ void reloadSongLibraryStateFromStorage() {
   userRecentlyPlayed.value = List.from(
     userBox.get('recentlyPlayedSongs', defaultValue: []),
   );
+  repairOfflineSongPaths();
+}
+
+/// Repairs stale absolute file paths in [userOfflineSongs] (for example after
+/// an iOS app update changes the sandbox container UUID).
+void repairOfflineSongPaths() {
+  if (kIsWeb || applicationDirPath.isEmpty) return;
+  try {
+    final current = userOfflineSongs.value;
+    if (current.isEmpty) return;
+
+    var changed = false;
+    final updated = <Map<String, dynamic>>[];
+
+    for (final entry in current) {
+      if (entry is! Map) continue;
+      final song = Map<String, dynamic>.from(entry);
+      final ytid = songYtid(song);
+
+      final resolvedAudio = FilePaths.resolveAudioPath(
+        song['audioPath']?.toString(),
+        ytid,
+      );
+      if (resolvedAudio != null && resolvedAudio != song['audioPath']) {
+        song['audioPath'] = resolvedAudio;
+        changed = true;
+      }
+
+      final resolvedArtwork = FilePaths.resolveArtworkPath(
+        song['artworkPath']?.toString(),
+        ytid,
+      );
+      if (resolvedArtwork != null && resolvedArtwork != song['artworkPath']) {
+        song['artworkPath'] = resolvedArtwork;
+        changed = true;
+      }
+
+      updated.add(song);
+    }
+
+    if (changed) {
+      userOfflineSongs.value = updated;
+      unawaited(addOrUpdateData<List>('userNoBackup', 'offlineSongs', updated));
+      logger.log('Repaired relocated offline song/artwork paths');
+    }
+  } catch (e, stackTrace) {
+    logger.log(
+      'Error repairing offline song paths',
+      error: e,
+      stackTrace: stackTrace,
+    );
+  }
 }
 
 // Timeouts and durations used across manifest fetching and cache validation.
-const Duration _manifestTimeout = Duration(seconds: 30);
+const Duration _manifestTimeout = Duration(seconds: 20);
 const Duration _cacheValidationDuration = Duration(hours: 1);
 
 /// Fetches a stream manifest for a song, honoring proxy settings.
@@ -517,7 +569,24 @@ Map<String, dynamic> getOfflineSongByYtid(String ytid) {
       (s) => s['ytid'] == ytid,
       orElse: () => <String, dynamic>{},
     );
-    return Map<String, dynamic>.from(song);
+    final result = Map<String, dynamic>.from(song);
+    if (result.isNotEmpty && !kIsWeb && applicationDirPath.isNotEmpty) {
+      final resolvedAudio = FilePaths.resolveAudioPath(
+        result['audioPath']?.toString(),
+        ytid,
+      );
+      if (resolvedAudio != null) {
+        result['audioPath'] = resolvedAudio;
+      }
+      final resolvedArtwork = FilePaths.resolveArtworkPath(
+        result['artworkPath']?.toString(),
+        ytid,
+      );
+      if (resolvedArtwork != null) {
+        result['artworkPath'] = resolvedArtwork;
+      }
+    }
+    return result;
   } catch (_) {
     return <String, dynamic>{};
   }
@@ -689,8 +758,11 @@ _selectedAudioStreams = {};
 
 const _maxSelectedAudioStreams = 50;
 
+String _songStreamCacheKey(String songId) =>
+    'song_${songId}_${audioQualitySetting.value}${lowDataMode.value ? '_lowdata' : ''}_url';
+
 String _selectedAudioStreamKey(String songId) =>
-    '${songId}_${audioQualitySetting.value}';
+    '${songId}_${audioQualitySetting.value}${lowDataMode.value ? '_lowdata' : ''}';
 
 /// Returns the stream resolved earlier for a song, unless it is old enough
 /// that its URL may have expired.
@@ -728,7 +800,7 @@ void _cacheSelectedAudioStream(String songId, AudioStreamInfo stream) {
 /// it again. Used when a cached URL turns out to be dead.
 Future<void> invalidateSongStreamCache(String songId) async {
   _selectedAudioStreams.remove(_selectedAudioStreamKey(songId));
-  await deleteData('cache', 'song_${songId}_${audioQualitySetting.value}_url');
+  await deleteData('cache', _songStreamCacheKey(songId));
 }
 
 /// Fetches the best available audio stream for a song.
@@ -754,9 +826,13 @@ Future<AudioStreamInfo?> fetchBestAudioStream(String? songId) async {
       selectedStream = selectAudioStreamForQuality(manifest.audioOnly);
     }
 
-    // Fall back to muxed audio streams (e.g. itag 18 MP4/AAC) if audio-only is unavailable
+    // Fall back to muxed audio streams (e.g. itag 18 MP4/AAC) if audio-only is unavailable.
+    // Always pick the lowest-bitrate muxed stream to avoid downloading large video payloads.
     if (selectedStream == null && manifest.muxed.isNotEmpty) {
-      selectedStream = selectAudioStreamForQuality(manifest.muxed);
+      selectedStream = selectAudioStreamForQuality(
+        manifest.muxed,
+        preferLowestBitrate: true,
+      );
     }
 
     if (selectedStream == null) {
@@ -795,7 +871,7 @@ Future<String?> fetchSongStreamUrl(String songId, bool isLive) async {
     }
 
     const _cacheDuration = Duration(hours: 3);
-    final cacheKey = 'song_${songId}_${audioQualitySetting.value}_url';
+    final cacheKey = _songStreamCacheKey(songId);
 
     // Try to get from cache
     final cachedUrl = await _getCachedSongUrl(cacheKey, _cacheDuration);

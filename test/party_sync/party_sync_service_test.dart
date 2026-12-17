@@ -76,6 +76,34 @@ void main() {
 
       expect(receivedMessages.any((m) => m.type == PartyMessageType.play), isTrue);
 
+      // Test online song prepare does not share host's platform-specific streamUrl
+      service.coordinateHostSongStart(
+        {'ytid': 'abc123', 'title': 'Online Song', 'isOffline': false},
+        streamUrl: 'https://host-ios-aac.example.com/audio.m4a',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final onlinePrepare = receivedMessages.lastWhere(
+        (m) => m.type == PartyMessageType.prepare,
+      );
+      expect(onlinePrepare.payload['isHostStream'], isFalse);
+      expect(onlinePrepare.payload['streamUrl'], isNull);
+
+      // Test offline song prepare shares host HTTP streamUrl
+      service.coordinateHostSongStart(
+        {'ytid': 'off456', 'title': 'Offline Song', 'isOffline': true},
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final offlinePrepare = receivedMessages.lastWhere(
+        (m) => m.type == PartyMessageType.prepare,
+      );
+      expect(offlinePrepare.payload['isHostStream'], isTrue);
+      expect(
+        offlinePrepare.payload['streamUrl'].toString(),
+        contains('/party/audio/off456'),
+      );
+
       // Clean up client
       await clientSocket.close();
       await Future<void>.delayed(const Duration(milliseconds: 100));

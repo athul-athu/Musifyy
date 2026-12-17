@@ -105,8 +105,9 @@ AudioOnlyStreamInfo? selectAudioOnlyStreamForQuality(
 }
 
 AudioStreamInfo? selectAudioStreamForQuality(
-  Iterable<AudioStreamInfo> availableSources,
-) {
+  Iterable<AudioStreamInfo> availableSources, {
+  bool preferLowestBitrate = false,
+}) {
   final list = availableSources.toList();
   if (list.isEmpty) return null;
 
@@ -131,6 +132,10 @@ AudioStreamInfo? selectAudioStreamForQuality(
   }
 
   selectionPool.sort((a, b) => b.bitrate.compareTo(a.bitrate));
+
+  if (preferLowestBitrate || lowDataMode.value) {
+    return selectionPool.last;
+  }
 
   final qualitySetting = audioQualitySetting.value;
 

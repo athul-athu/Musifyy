@@ -13,6 +13,7 @@ import 'package:musify/extensions/l10n.dart';
 import 'package:musify/localization/app_localizations.dart';
 import 'package:musify/screens/local_sync_page.dart';
 import 'package:musify/services/audio_service.dart';
+import 'package:musify/services/common_services.dart' show repairOfflineSongPaths;
 import 'package:musify/services/data_manager.dart';
 import 'package:musify/services/io_service.dart';
 import 'package:musify/services/listening_stats_service.dart';
@@ -102,12 +103,15 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
 
     WidgetsBinding.instance.addObserver(this);
 
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (isMobilePlatform) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
 
     final platformDispatcher = PlatformDispatcher.instance;
 
     // This callback is called every time the brightness changes.
     platformDispatcher.onPlatformBrightnessChanged = () {
+      if (!mounted) return;
       if (themeMode == ThemeMode.system) {
         setState(() {
           brightness = platformDispatcher.platformBrightness;
@@ -170,7 +174,16 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
         if (shouldWeCheckUpdates.value == null) {
           // show dialog that asks user if they want to enable update checks
           SchedulerBinding.instance.addPostFrameCallback((_) {
-            showUpdateCheckDialog(NavigationManager().context);
+            if (!mounted) return;
+            try {
+              showUpdateCheckDialog(NavigationManager().context);
+            } catch (e, stackTrace) {
+              logger.log(
+                'Error showing update check dialog',
+                error: e,
+                stackTrace: stackTrace,
+              );
+            }
           });
         } else {
           SchedulerBinding.instance.addPostFrameCallback((_) async {
@@ -186,7 +199,11 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      unawaited(LocalSyncService.instance.syncOnResume());
+      try {
+        if (Hive.isBoxOpen('settings')) {
+          unawaited(LocalSyncService.instance.syncOnResume());
+        }
+      } catch (_) {}
     }
     super.didChangeAppLifecycleState(state);
     // Persist listening stats when the app leaves the foreground. This is the
@@ -196,10 +213,12 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      listeningStatsService.recordListeningSessionProgress(
-        wasPlaying: audioHandler.audioPlayer.playing,
-      );
-      unawaited(listeningStatsService.flush());
+      try {
+        listeningStatsService.recordListeningSessionProgress(
+          wasPlaying: audioHandler.audioPlayer.playing,
+        );
+        unawaited(listeningStatsService.flush());
+      } catch (_) {}
     }
   }
 
@@ -213,7 +232,9 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
       showIncomingPairingDialog,
     );
     unawaited(LocalSyncService.instance.dispose());
-    Hive.close();
+    try {
+      Hive.close();
+    } catch (_) {}
     unawaited(sharingIntentSubscription?.cancel());
     unawaited(appLinksSubscription?.cancel());
     super.dispose();
@@ -265,6 +286,25 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+    logger.log(
+      'Unhandled FlutterError',
+      error: details.exception,
+      stackTrace: details.stack,
+    );
+  };
+
+  PlatformDispatcher.instance.onError = (error, stack) {
+    logger.log(
+      'Unhandled PlatformDispatcher error',
+      error: error,
+      stackTrace: stack,
+    );
+    return true;
+  };
+
   await initialisation();
 
   runApp(const Musify());
@@ -359,6 +399,7 @@ Future<void> initialisation() async {
   try {
     await _initStorageAndHive();
     await _openBoxes();
+    repairOfflineSongPaths();
   } catch (e, stackTrace) {
     logger.log(
       'Storage/Hive Initialization Error',
