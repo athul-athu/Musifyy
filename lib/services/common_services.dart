@@ -130,8 +130,21 @@ void repairOfflineSongPaths() {
 }
 
 // Timeouts and durations used across manifest fetching and cache validation.
-const Duration _manifestTimeout = Duration(seconds: 20);
+const Duration _manifestTimeout = Duration(seconds: 12);
 const Duration _cacheValidationDuration = Duration(hours: 1);
+
+YoutubeApiClient? _lastWorkingYoutubeClient;
+
+void _recordWinningClientFromManifest(StreamManifest manifest) {
+  final sampleUrl = manifest.audioOnly.isNotEmpty
+      ? manifest.audioOnly.first.url.toString()
+      : (manifest.muxed.isNotEmpty ? manifest.muxed.first.url.toString() : null);
+  if (sampleUrl == null) return;
+  final client = youtubeClientFromStreamUrl(sampleUrl);
+  if (client != null) {
+    _lastWorkingYoutubeClient = client;
+  }
+}
 
 /// Fetches a stream manifest for a song, honoring proxy settings.
 Future<StreamManifest?> _fetchStreamManifest(String songId) async {
@@ -139,10 +152,14 @@ Future<StreamManifest?> _fetchStreamManifest(String songId) async {
     return ProxyManager().getSongManifest(songId).timeout(_manifestTimeout);
   }
 
+  final clients = getPlatformClients(preferredClient: _lastWorkingYoutubeClient);
+
   try {
-    return await ytClient.videos.streams
-        .getManifest(songId, ytClients: customClients)
+    final manifest = await ytClient.videos.streams
+        .getManifest(songId, ytClients: clients, requireWatchPage: false)
         .timeout(_manifestTimeout);
+    _recordWinningClientFromManifest(manifest);
+    return manifest;
   } catch (e, stackTrace) {
     logger.log(
       'Direct stream manifest fetch failed for $songId, attempting proxy fallback',
@@ -154,6 +171,7 @@ Future<StreamManifest?> _fetchStreamManifest(String songId) async {
           .getSongManifest(songId)
           .timeout(_manifestTimeout);
       if (proxiedManifest != null) {
+        _recordWinningClientFromManifest(proxiedManifest);
         return proxiedManifest;
       }
     } catch (_) {}
@@ -246,6 +264,12 @@ Future<List> _getRecommendationsFromRecentlyPlayed() async {
   return _getRecommendationsFromSeedSongs(recent);
 }
 
+const Duration _maxRecommendedSongDuration = Duration(minutes: 10);
+
+/// Returns true when [duration] is unknown or at most 10 minutes.
+bool isWithinMaxRecommendedDuration(Duration? duration) =>
+    duration == null || duration <= _maxRecommendedSongDuration;
+
 /// Expands seed songs into related videos and ranks them for home and playlist recommendations.
 Future<List> _getRecommendationsFromSeedSongs(List seedSongs) async {
   final seeds = seedSongs
@@ -264,7 +288,11 @@ Future<List> _getRecommendationsFromSeedSongs(List seedSongs) async {
       final song = await ytClient.videos.get(songData['ytid']);
       final related = await ytClient.videos.getRelatedVideos(song) ?? [];
       for (var i = 0; i < related.length && i < 8; i++) {
-        final s = returnSongLayout(0, related[i]);
+        final video = related[i];
+        if (video.isLive || !isWithinMaxRecommendedDuration(video.duration)) {
+          continue;
+        }
+        final s = returnSongLayout(0, video);
         final id = s['ytid'];
         final positionWeight = 1.0 - (i / 8);
         final recencyWeight = 1.0 - (seedIndex / seeds.length);
@@ -690,6 +718,9 @@ Future<Map<String, dynamic>?> getSimilarSong(
     final relatedSongs = await ytClient.videos.getRelatedVideos(song) ?? [];
 
     for (final video in relatedSongs) {
+      if (video.isLive || !isWithinMaxRecommendedDuration(video.duration)) {
+        continue;
+      }
       final candidate = returnSongLayout(0, video);
       final candidateId = candidate['ytid']?.toString();
       if (candidateId != null &&
@@ -705,6 +736,9 @@ Future<Map<String, dynamic>?> getSimilarSong(
       try {
         final searchResults = await ytClient.search.search('$author songs');
         for (final video in searchResults) {
+          if (video.isLive || !isWithinMaxRecommendedDuration(video.duration)) {
+            continue;
+          }
           final candidate = returnSongLayout(0, video);
           final candidateId = candidate['ytid']?.toString();
           if (candidateId != null &&

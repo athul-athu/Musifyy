@@ -196,3 +196,24 @@ bool _isDolbyCodec(String codec) {
       codec.contains('eac3') ||
       codec.contains('dolby');
 }
+
+/// Identifies which [YoutubeApiClient] generated a googlevideo.com stream URL.
+YoutubeApiClient? youtubeClientFromStreamUrl(String url) {
+  final clientName = Uri.tryParse(url)?.queryParameters['c']?.toUpperCase();
+  return switch (clientName) {
+    'VISIONOS' => YoutubeApiClient.visionOs,
+    'IOS' => YoutubeApiClient.ios,
+    'ANDROID' => YoutubeApiClient.android,
+    'TVHTML5' => YoutubeApiClient.tv,
+    _ => null,
+  };
+}
+
+/// Returns matching HTTP headers (such as User-Agent) required by YouTube's
+/// CDN for stream URLs minted by app clients like IOS or ANDROID.
+Map<String, String>? streamRequestHeadersForUrl(String url) {
+  final client = youtubeClientFromStreamUrl(url);
+  if (client == null) return null;
+  final headers = clientRequestHeaders(client);
+  return headers.isEmpty ? null : headers;
+}

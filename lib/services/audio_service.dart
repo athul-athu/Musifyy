@@ -8,6 +8,7 @@ import 'package:hive/hive.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:musify/main.dart';
 import 'package:musify/models/position_data.dart';
+import 'package:musify/services/audio_cache_service.dart';
 import 'package:musify/services/audio_service_android_auto.dart';
 import 'package:musify/services/common_services.dart';
 import 'package:musify/services/data_manager.dart';
@@ -17,6 +18,7 @@ import 'package:musify/services/party_sync/party_sync_service.dart';
 import 'package:musify/services/proxy_manager.dart' show ytClient;
 import 'package:musify/services/router_service.dart';
 import 'package:musify/services/settings_manager.dart';
+import 'package:musify/utilities/app_utils.dart';
 import 'package:musify/utilities/flutter_toast.dart';
 import 'package:musify/utilities/map_utils.dart';
 import 'package:musify/utilities/media_duration.dart';
@@ -120,7 +122,6 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
   // Playback, history, and timing limits.
   static const int _maxConsecutiveErrors = 3;
   static const int _maxHistorySize = 50;
-  static const int _queueLookahead = 1;
   static const int _maxConcurrentPreloads = 1;
   static const Duration _errorRetryDelay = Duration(seconds: 2);
   static const Duration _songTransitionTimeout = Duration(seconds: 45);
@@ -1732,10 +1733,11 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
     }
   }
 
+  bool _isCachingUpcomingAudio = false;
+
   void _preloadUpcomingSongs() {
-    // Don't attempt to preload while offline mode or low-data mode is enabled,
-    // or when there is no active song.
-    if (offlineMode.value || lowDataMode.value || _currentQueueIndex < 0) {
+    // Don't attempt to preload while offline mode is enabled or no current song.
+    if (offlineMode.value || _currentQueueIndex < 0) {
       return;
     }
 
@@ -1747,7 +1749,6 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
         state == ProcessingState.buffering) {
       Future.delayed(const Duration(seconds: 5), () {
         if (!offlineMode.value &&
-            !lowDataMode.value &&
             audioPlayer.processingState == ProcessingState.ready) {
           _preloadUpcomingSongs();
         }
@@ -1755,26 +1756,36 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
       return;
     }
 
+    final lookahead = carCommuteMode.value
+        ? AudioCacheService.carModeLookahead
+        : (lowDataMode.value
+            ? AudioCacheService.lowDataLookahead
+            : AudioCacheService.defaultLookahead);
+
     Future.microtask(() async {
       try {
         final songsToPreload = <Map>[];
+        final upcomingYtIds = <String>{};
 
-        for (var i = 1; i <= _queueLookahead; i++) {
+        for (var i = 1; i <= lookahead; i++) {
           final nextIndex = _currentQueueIndex + i;
           if (nextIndex < _queueList.length) {
             final nextSong = _queueList[nextIndex];
-            final ytid = nextSong['ytid'];
+            final ytid = nextSong['ytid']?.toString();
 
-            if (ytid != null &&
-                !isSongAlreadyOffline(ytid) &&
-                !_preloadedYtIds.contains(ytid) &&
-                !_preloadingYtIds.contains(ytid)) {
-              songsToPreload.add(nextSong);
+            if (ytid != null && ytid.isNotEmpty) {
+              upcomingYtIds.add(ytid);
+              if (!isSongAlreadyOffline(ytid) &&
+                  !_preloadedYtIds.contains(ytid) &&
+                  !_preloadingYtIds.contains(ytid)) {
+                songsToPreload.add(nextSong);
+              }
             }
           }
         }
 
         await _preloadSongsSequentially(songsToPreload);
+        await _cacheUpcomingSongsSequentially(lookahead, upcomingYtIds);
       } catch (e, stackTrace) {
         logger.log(
           'Error in _preloadUpcomingSongs',
@@ -1783,6 +1794,41 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
         );
       }
     });
+  }
+
+  Future<void> _cacheUpcomingSongsSequentially(
+    int lookahead,
+    Set<String> upcomingYtIds,
+  ) async {
+    if (_isCachingUpcomingAudio || offlineMode.value) return;
+    _isCachingUpcomingAudio = true;
+
+    try {
+      for (var i = 1; i <= lookahead; i++) {
+        if (offlineMode.value) break;
+        final nextIndex = _currentQueueIndex + i;
+        if (nextIndex < 0 || nextIndex >= _queueList.length) break;
+
+        // Yield if active player started loading/buffering a new track.
+        final state = audioPlayer.processingState;
+        if (state == ProcessingState.loading ||
+            state == ProcessingState.buffering) {
+          break;
+        }
+
+        final nextSong = _queueList[nextIndex];
+        final ytid = nextSong['ytid']?.toString();
+        if (ytid == null || ytid.isEmpty) continue;
+
+        await AudioCacheService.instance.cacheSongAudio(
+          ytid,
+          isLive: nextSong['isLive'] == true,
+          protectedYtIds: upcomingYtIds,
+        );
+      }
+    } finally {
+      _isCachingUpcomingAudio = false;
+    }
   }
 
   Future<void> _preloadSongsSequentially(List<Map> songsToPreload) async {
@@ -2219,6 +2265,13 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
         error: e,
         stackTrace: st,
       );
+    }
+
+    // Check rolling temp audio cache (pre-cached for low-signal / car commute).
+    final tempCachedPath = FilePaths.resolveTempCachedAudioPath(ytid);
+    if (tempCachedPath != null) {
+      songData['audioPath'] = tempCachedPath;
+      return true;
     }
 
     // Fallback: prefer an existing local `audioPath` (or relocated file) on
@@ -2771,7 +2824,8 @@ class MusifyAudioHandler extends BaseAudioHandler implements AndroidAutoHost {
       }
 
       final uri = Uri.parse(songUrl);
-      final audioSource = AudioSource.uri(uri, tag: tag);
+      final headers = streamRequestHeadersForUrl(songUrl);
+      final audioSource = AudioSource.uri(uri, headers: headers, tag: tag);
 
       if (!sponsorBlockSupport.value) {
         return audioSource;

@@ -43,12 +43,24 @@ final useProxy = ValueNotifier<bool>(
   Hive.box('settings').get('useProxy', defaultValue: false),
 );
 
+const String defaultCustomProxyUrl = 'https://musify-proxy.musifyy.workers.dev';
+
+final customProxyUrl = ValueNotifier<String>(
+  Hive.box('settings')
+      .get('customProxyUrl', defaultValue: defaultCustomProxyUrl)
+      .toString(),
+);
+
 final audioQualitySetting = ValueNotifier<String>(
   Hive.box('settings').get('audioQuality', defaultValue: 'high'),
 );
 
 final lowDataMode = ValueNotifier<bool>(
   Hive.box('settings').get('lowDataMode', defaultValue: false),
+);
+
+final carCommuteMode = ValueNotifier<bool>(
+  Hive.box('settings').get('carCommuteMode', defaultValue: false),
 );
 
 final showAudioQualityBadge = ValueNotifier<bool>(
@@ -148,11 +160,15 @@ void reloadSettingsFromStorage() {
     defaultValue: false,
   );
   useProxy.value = settings.get('useProxy', defaultValue: false);
+  customProxyUrl.value = settings
+      .get('customProxyUrl', defaultValue: defaultCustomProxyUrl)
+      .toString();
   audioQualitySetting.value = settings.get(
     'audioQuality',
     defaultValue: 'high',
   );
   lowDataMode.value = settings.get('lowDataMode', defaultValue: false);
+  carCommuteMode.value = settings.get('carCommuteMode', defaultValue: false);
   showAudioQualityBadge.value = settings.get(
     'showAudioQualityBadge',
     defaultValue: false,

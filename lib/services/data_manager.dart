@@ -13,6 +13,7 @@ import 'package:hive/src/hive_impl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:musify/extensions/l10n.dart';
 import 'package:musify/main.dart' show logger;
+import 'package:musify/services/audio_cache_service.dart';
 
 // Cache durations for different types of data
 const Duration songCacheDuration = Duration(hours: 1, minutes: 30);
@@ -135,6 +136,7 @@ Future<bool> clearCache() async {
 
     final cacheBox = await _openBox('cache');
     await cacheBox.clear();
+    await AudioCacheService.instance.clearTempAudioCache();
     return true;
   } catch (e, stackTrace) {
     logger.log('Failed to clear cache', error: e, stackTrace: stackTrace);

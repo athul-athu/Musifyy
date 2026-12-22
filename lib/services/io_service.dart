@@ -10,6 +10,7 @@ class FilePaths {
   // Directory names
   static const String tracksDir = 'tracks';
   static const String artworksDir = 'artworks';
+  static const String tempAudioCacheDir = 'temp_audio_cache';
 
   // Get full paths for various file types
   static String getAudioPath(String songId) {
@@ -18,6 +19,24 @@ class FilePaths {
 
   static String getArtworkPath(String songId) {
     return '$applicationDirPath/$artworksDir/$songId$artworkExtension';
+  }
+
+  static String getTempAudioCachePath(String songId) {
+    return '$applicationDirPath/$tempAudioCacheDir/$songId$audioExtension';
+  }
+
+  /// Returns the temp-cached audio path for [songId] if it exists and is non-empty.
+  static String? resolveTempCachedAudioPath(String? songId) {
+    if (songId == null || songId.isEmpty || applicationDirPath.isEmpty) {
+      return null;
+    }
+    final file = File(getTempAudioCachePath(songId));
+    try {
+      if (file.existsSync() && file.lengthSync() > 0) {
+        return file.path;
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// Resolves an existing local audio file path, recovering from iOS sandbox
@@ -75,6 +94,9 @@ class FilePaths {
   static Future<void> ensureDirectoriesExist() async {
     final tracksDirectory = Directory('$applicationDirPath/$tracksDir');
     final artworksDirectory = Directory('$applicationDirPath/$artworksDir');
+    final tempCacheDirectory = Directory(
+      '$applicationDirPath/$tempAudioCacheDir',
+    );
 
     if (!await tracksDirectory.exists()) {
       await tracksDirectory.create(recursive: true);
@@ -82,6 +104,10 @@ class FilePaths {
 
     if (!await artworksDirectory.exists()) {
       await artworksDirectory.create(recursive: true);
+    }
+
+    if (!await tempCacheDirectory.exists()) {
+      await tempCacheDirectory.create(recursive: true);
     }
   }
 }

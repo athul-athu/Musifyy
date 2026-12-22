@@ -166,6 +166,25 @@ class SettingsPage extends StatelessWidget {
           },
         ),
         ValueListenableBuilder<bool>(
+          valueListenable: carCommuteMode,
+          builder: (_, value, __) {
+            return CustomBar(
+              'Car / Commute Mode',
+              FluentIcons.vehicle_car_24_regular,
+              description:
+                  'Pre-caches up to 10 upcoming queue songs in temp storage for uninterrupted playback in dead zones',
+              trailing: Switch(
+                value: value,
+                onChanged: (value) {
+                  carCommuteMode.value = value;
+                  addOrUpdateData<bool>('settings', 'carCommuteMode', value);
+                  showToast(context, context.l10n!.settingChangedMsg);
+                },
+              ),
+            );
+          },
+        ),
+        ValueListenableBuilder<bool>(
           valueListenable: useProxy,
           builder: (_, value, __) {
             return CustomBar(
@@ -180,6 +199,20 @@ class SettingsPage extends StatelessWidget {
                   showToast(context, context.l10n!.settingChangedMsg);
                 },
               ),
+            );
+          },
+        ),
+        ValueListenableBuilder<String>(
+          valueListenable: customProxyUrl,
+          builder: (_, url, __) {
+            final trimmed = url.trim();
+            return CustomBar(
+              'Cloudflare Proxy URL',
+              FluentIcons.server_24_regular,
+              description: trimmed.isEmpty
+                  ? 'Not set (optional private Cloudflare Worker URL)'
+                  : trimmed,
+              onTap: () => _showCustomProxyUrlDialog(context),
             );
           },
         ),
@@ -644,6 +677,49 @@ class SettingsPage extends StatelessWidget {
             icon: qualityIcons[index],
           );
         },
+      ),
+    );
+  }
+
+  void _showCustomProxyUrlDialog(BuildContext context) {
+    final controller = TextEditingController(text: customProxyUrl.value);
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Cloudflare Proxy URL'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            hintText: 'https://musify-proxy.yourname.workers.dev',
+            labelText: 'Worker URL (leave empty to disable)',
+          ),
+          keyboardType: TextInputType.url,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              customProxyUrl.value = '';
+              addOrUpdateData<String>('settings', 'customProxyUrl', '');
+              Navigator.of(dialogContext).pop();
+              showToast(context, context.l10n!.settingChangedMsg);
+            },
+            child: Text(context.l10n!.clear),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(context.l10n!.cancel),
+          ),
+          FilledButton(
+            onPressed: () {
+              final value = controller.text.trim();
+              customProxyUrl.value = value;
+              addOrUpdateData<String>('settings', 'customProxyUrl', value);
+              Navigator.of(dialogContext).pop();
+              showToast(context, context.l10n!.settingChangedMsg);
+            },
+            child: Text(context.l10n!.confirm),
+          ),
+        ],
       ),
     );
   }

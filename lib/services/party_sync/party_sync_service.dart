@@ -15,6 +15,7 @@ import 'package:musify/services/common_services.dart';
 import 'package:musify/services/party_sync/party_clock_service.dart';
 import 'package:musify/services/party_sync/party_drift_controller.dart';
 import 'package:musify/services/party_sync/party_protocol.dart';
+import 'package:musify/utilities/app_utils.dart';
 import 'package:musify/utilities/platform_utils.dart';
 
 enum PartyRole {
@@ -1703,7 +1704,8 @@ class PartySyncService {
       audioHandler.mediaItem.add(mediaItem);
 
       // 5. Pre-load audio source in paused state
-      final source = AudioSource.uri(Uri.parse(streamUrl));
+      final headers = streamRequestHeadersForUrl(streamUrl);
+      final source = AudioSource.uri(Uri.parse(streamUrl), headers: headers);
       await audioHandler.audioPlayer.setAudioSource(source);
 
       if (currentEpoch != _speakerPrepareEpoch) return;

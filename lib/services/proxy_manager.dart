@@ -11,6 +11,39 @@ import 'package:musify/models/proxy_model.dart';
 import 'package:musify/services/settings_manager.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
+class _CloudflareWorkerHttpClient extends http.BaseClient {
+  _CloudflareWorkerHttpClient(this.workerBaseUrl, [http.Client? inner])
+      : _inner = inner ?? http.Client();
+
+  final String workerBaseUrl;
+  final http.Client _inner;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final base = workerBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final targetUri = Uri.parse(
+      '$base/?url=${Uri.encodeComponent(request.url.toString())}',
+    );
+    final forwarded = http.Request(request.method, targetUri)
+      ..headers.addAll(request.headers)
+      ..followRedirects = request.followRedirects
+      ..maxRedirects = request.maxRedirects;
+
+    if (request is http.Request) {
+      forwarded.bodyBytes = request.bodyBytes;
+    } else {
+      forwarded.bodyBytes = await request.finalize().toBytes();
+    }
+
+    return _inner.send(forwarded);
+  }
+
+  @override
+  void close() {
+    _inner.close();
+  }
+}
+
 class _ProxyResources {
   _ProxyResources(this.httpClient, this.ioClient);
 
@@ -43,6 +76,13 @@ class ProxyManager {
         return;
       }
       unawaited(_initializeForGeneration(generation));
+    });
+    customProxyUrl.addListener(() {
+      final generation = ++_proxySettingsGeneration;
+      if (useProxy.value) {
+        _disableProxyClient();
+        unawaited(_initializeForGeneration(generation));
+      }
     });
   }
   // Timeout constants
@@ -208,6 +248,22 @@ class ProxyManager {
 
     _initializationCompletion = Completer<void>();
     try {
+      final workerUrl = customProxyUrl.value.trim();
+      if (workerUrl.isNotEmpty) {
+        if (_sharedYt != null && _sharedYt != _defaultYt) {
+          try {
+            _sharedYt?.close();
+          } catch (_) {}
+        }
+        _sharedYt = YoutubeExplode(
+          httpClient: YoutubeHttpClient(
+            _CloudflareWorkerHttpClient(workerUrl),
+          ),
+        );
+        _sharedProxyAddress = workerUrl;
+        return;
+      }
+
       if (!_hasFetched) await _fetchProxies();
       if (_proxiesByCountry.isEmpty) await _fetchProxies();
       if (!useProxy.value ||
@@ -271,7 +327,11 @@ class ProxyManager {
   ) async {
     try {
       final manifest = await _defaultYt.videos.streams
-          .getManifest(songId, ytClients: customClients)
+          .getManifest(
+            songId,
+            ytClients: getPlatformClients(),
+            requireWatchPage: false,
+          )
           .timeout(Duration(seconds: timeoutSeconds));
       return manifest;
     } catch (e) {
@@ -290,7 +350,11 @@ class ProxyManager {
       final res = _ensureProxyResources(proxy, timeoutSeconds: timeoutSeconds);
       ytClient = YoutubeExplode(httpClient: YoutubeHttpClient(res.ioClient));
       final manifest = await ytClient.videos.streams
-          .getManifest(songId, ytClients: customClients)
+          .getManifest(
+            songId,
+            ytClients: getPlatformClients(),
+            requireWatchPage: false,
+          )
           .timeout(Duration(seconds: timeoutSeconds));
       _workingProxies.add(proxy);
       return manifest;
@@ -515,11 +579,52 @@ class ProxyManager {
     );
   }
 
+  Future<StreamManifest?> _validateWorker(
+    String workerUrl,
+    String songId,
+    int timeoutSeconds,
+  ) async {
+    YoutubeExplode? workerYt;
+    try {
+      workerYt = YoutubeExplode(
+        httpClient: YoutubeHttpClient(_CloudflareWorkerHttpClient(workerUrl)),
+      );
+      return await workerYt.videos.streams
+          .getManifest(
+            songId,
+            ytClients: getPlatformClients(),
+            requireWatchPage: false,
+          )
+          .timeout(Duration(seconds: timeoutSeconds));
+    } catch (e, stackTrace) {
+      logger.log(
+        'ProxyManager: Cloudflare Worker proxy failed for $songId',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      return null;
+    } finally {
+      try {
+        workerYt?.close();
+      } catch (_) {}
+    }
+  }
+
   Future<StreamManifest?> getSongManifest(String songId) async {
+    final workerUrl = customProxyUrl.value.trim();
+    if (workerUrl.isNotEmpty) {
+      final workerManifest = await _validateWorker(workerUrl, songId, 10);
+      if (workerManifest != null) return workerManifest;
+    }
+
     if (useProxy.value) {
       final directManifest =
           await _validateDirect(songId, _validateDirectTimeout);
       if (directManifest != null) return directManifest;
+    }
+
+    if (!useProxy.value) {
+      return null;
     }
 
     if (DateTime.now().difference(_lastFetched).inMinutes >=
@@ -533,16 +638,42 @@ class ProxyManager {
   }
 
   Future<StreamManifest?> _tryProxies(String songId) async {
-    StreamManifest? manifest;
-    var attempts = 0;
-    const maxAttempts = 5;
-    do {
-      if (attempts++ >= maxAttempts) break;
-      final proxy = await _getRandomProxy();
-      if (proxy == null) break;
-      manifest = await _validateProxy(proxy, songId, 5);
-    } while (manifest == null);
-    return manifest;
+    const batchSize = 3;
+    const maxBatches = 2;
+
+    for (var batch = 0; batch < maxBatches; batch++) {
+      final candidates = <ProxyInfo>[];
+      for (var i = 0; i < batchSize; i++) {
+        final proxy = await _getRandomProxy();
+        if (proxy == null) break;
+        if (!candidates.any((c) => c.address == proxy.address)) {
+          candidates.add(proxy);
+        }
+      }
+      if (candidates.isEmpty) break;
+
+      final completer = Completer<StreamManifest?>();
+      var pending = candidates.length;
+
+      for (final proxy in candidates) {
+        unawaited(
+          _validateProxy(proxy, songId, 4).then((manifest) {
+            if (manifest != null && !completer.isCompleted) {
+              completer.complete(manifest);
+              return;
+            }
+            if (--pending == 0 && !completer.isCompleted) {
+              completer.complete(null);
+            }
+          }),
+        );
+      }
+
+      final result = await completer.future;
+      if (result != null) return result;
+    }
+
+    return null;
   }
 
   /// Performs an HTTP GET request that respects current proxy settings.
@@ -551,6 +682,20 @@ class ProxyManager {
     Map<String, String>? headers,
     int timeoutSeconds = 10,
   }) async {
+    final workerUrl = customProxyUrl.value.trim();
+    if (useProxy.value && workerUrl.isNotEmpty) {
+      final base = workerUrl.replaceAll(RegExp(r'/+$'), '');
+      final proxiedUri = Uri.parse(
+        '$base/?url=${Uri.encodeComponent(uri.toString())}',
+      );
+      return http
+          .get(proxiedUri, headers: headers)
+          .timeout(
+            Duration(seconds: timeoutSeconds),
+            onTimeout: () => http.Response('Timeout', 408),
+          );
+    }
+
     if (!useProxy.value || _sharedProxyAddress == null) {
       return http
           .get(uri, headers: headers)
